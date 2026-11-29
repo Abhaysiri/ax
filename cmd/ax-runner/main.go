@@ -25,8 +25,11 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
+	"fmt"
 	"log/slog"
+	"math"
 	"os"
 	"os/signal"
 	"syscall"
@@ -36,6 +39,10 @@ import (
 )
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "pty" {
+		os.Exit(runPTY(os.Args[2:]))
+	}
+
 	var (
 		cfg      runner.Config
 		taskFile string
@@ -78,4 +85,58 @@ func main() {
 func fatal(err error) {
 	slog.Error("task runner failed", "error", err)
 	os.Exit(1)
+}
+
+func runPTY(args []string) int {
+	fs := flag.NewFlagSet("pty", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	var (
+		rows   uint
+		cols   uint
+		term   string
+		framed bool
+	)
+	fs.UintVar(&rows, "rows", 24, "Initial terminal rows")
+	fs.UintVar(&cols, "cols", 80, "Initial terminal columns")
+	fs.StringVar(&term, "term", "", "TERM value to set for the command (defaults to inherited TERM)")
+	fs.BoolVar(&framed, "framed", false, "Read ptyframe-encoded data and resize packets from stdin")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+
+	cmdArgs := fs.Args()
+	if len(cmdArgs) == 0 {
+		fmt.Fprintln(os.Stderr, "ax-runner pty: missing command after --")
+		return 2
+	}
+
+	sigs := make(chan os.Signal, 4)
+	signal.Notify(sigs, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
+	defer signal.Stop(sigs)
+
+	code, err := runner.RunPTY(context.Background(), runner.PTYOptions{
+		Command: cmdArgs,
+		Rows:    clampUint16(rows),
+		Cols:    clampUint16(cols),
+		Term:    term,
+		Framed:  framed,
+		Stdin:   os.Stdin,
+		Stdout:  os.Stdout,
+		Signals: sigs,
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "ax-runner pty: %v\n", err)
+		return 1
+	}
+	return code
+}
+
+func clampUint16(v uint) uint16 {
+	if v > math.MaxUint16 {
+		return math.MaxUint16
+	}
+	return uint16(v)
 }

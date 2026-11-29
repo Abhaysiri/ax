@@ -30,6 +30,7 @@ import (
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/protobuf/types/known/durationpb"
 )
 
 // Client interacts with the in-actor guest daemon.
@@ -103,6 +104,8 @@ type ExecOptions struct {
 	// Signals, if set, delivers each signal received on it to the process group.
 	// Only SIGHUP, SIGINT, SIGQUIT and SIGTERM are forwarded.
 	Signals <-chan os.Signal
+	// Timeout, when > 0, overrides the guest's default process timeout.
+	Timeout time.Duration
 }
 
 // Exec runs a command inside the task container, feeding it opts.Stdin and
@@ -112,12 +115,17 @@ func (c *Client) Exec(ctx context.Context, opts ExecOptions) (int, error) {
 		return 1, errors.New("exec: command cannot be empty")
 	}
 
-	proc, err := c.process.StartProcess(ctx, &ateenvv1alpha.StartProcessRequest{
+	req := &ateenvv1alpha.StartProcessRequest{
 		Command: opts.Command,
 		Cwd:     opts.Cwd,
 		Env:     opts.Env,
 		Stdin:   opts.Stdin != nil,
-	})
+	}
+	if opts.Timeout > 0 {
+		req.Timeout = durationpb.New(opts.Timeout)
+	}
+
+	proc, err := c.process.StartProcess(ctx, req)
 	if err != nil {
 		return 1, fmt.Errorf("starting process: %w", err)
 	}

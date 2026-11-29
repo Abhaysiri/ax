@@ -34,6 +34,7 @@ import (
 	"github.com/google/ax/internal/tunnel"
 	"github.com/google/ax/internal/version"
 	"github.com/google/ax/pkg/apis/v1alpha1"
+	"golang.org/x/term"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -113,7 +114,7 @@ func main() {
 	case "ssh":
 		// Answer help and usage errors before resolving the server, which may
 		// start a port-forward to the cluster.
-		if _, _, help, err := parseSSHArgs(cleanArgs); help || err != nil {
+		if opts, err := parseSSHArgs(cleanArgs); opts.help || err != nil {
 			fmt.Println(sshUsage)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "Error: %v\n", err)
@@ -271,8 +272,8 @@ Available Commands:
   describe workspace <name> Show detailed information about a workspace
   describe gateway <name> Show detailed information about a gateway
   describe model <name>   Show detailed information about a model
-  ssh <task-name> [-- cmd] Run a command or shell inside the running task container
-                          (Ctrl-C is forwarded; press it twice quickly, or Ctrl-\, to exit locally)
+  ssh [-T] <task-name> [-- cmd] Run a command or shell inside the running task container
+                          (allocates a PTY when stdin is a terminal; -T/--no-pty disables it)
   suspend task <name>     Suspend execution of a task and checkpoint state
   resume task <name>      Resume execution of a suspended task
   promote task <name> --to <context> Promote a task to another cluster
@@ -1048,50 +1049,79 @@ func runTunnel(args []string) error {
 }
 
 const sshUsage = `Usage:
-  ax ssh <task-name> [-- command...]
+  ax ssh [-T|--no-pty] <task-name> [-- command...]
 
 Run a command inside a running task's container, or /bin/sh when no command is
-given. The task must be Running and have spec.debug: true.
+given. Allocates a pseudo-terminal when standard input is a terminal unless -T
+or --no-pty is passed. The task must be Running and have spec.debug: true.
+
+Flags:
+  -T, --no-pty  Disable pseudo-terminal allocation and use plain pipes
 
 Examples:
   ax ssh task123
   ax ssh task123 -- ls -la /workspace
+  ax ssh -T task123 -- cat
   ax ssh -a my-atespace task123 -- python3 main.py`
 
-// parseSSHArgs splits the arguments of `ax ssh` into the task name and the command
-// to run, defaulting the command to /bin/sh. help reports a -h or --help given in
-// place of the task name. Arguments after the task name form the command, passed
-// verbatim, with or without a separating "--" directly after the task name.
-func parseSSHArgs(args []string) (taskName string, command []string, help bool, err error) {
-	if len(args) == 0 || args[0] == "--" {
-		return "", nil, false, errors.New("missing task name")
+type sshOptions struct {
+	taskName string
+	command  []string
+	noPTY    bool
+	help     bool
+}
+
+// parseSSHArgs splits the arguments of `ax ssh` into flags, the task name, and
+// the command to run, defaulting the command to /bin/sh. Flags are only
+// recognized before the task name; arguments after the task name form the
+// command verbatim, with or without a separating "--" directly after it.
+func parseSSHArgs(args []string) (sshOptions, error) {
+	var opts sshOptions
+	i := 0
+	for i < len(args) {
+		arg := args[i]
+		if arg == "-h" || arg == "--help" {
+			opts.help = true
+			return opts, nil
+		}
+		if arg == "-T" || arg == "--no-pty" {
+			opts.noPTY = true
+			i++
+			continue
+		}
+		if arg == "--" {
+			return sshOptions{}, errors.New("missing task name")
+		}
+		if strings.HasPrefix(arg, "-") {
+			return sshOptions{}, fmt.Errorf("unknown flag %q", arg)
+		}
+		break
 	}
-	if args[0] == "-h" || args[0] == "--help" {
-		return "", nil, true, nil
-	}
-	if strings.HasPrefix(args[0], "-") {
-		return "", nil, false, fmt.Errorf("unknown flag %q", args[0])
+	if i >= len(args) {
+		return sshOptions{}, errors.New("missing task name")
 	}
 
-	taskName = args[0]
+	opts.taskName = args[i]
 	// Only a "--" directly after the task name is the separator. Any later "--"
 	// belongs to the remote command (for example `git log -- file`).
-	rest := args[1:]
+	rest := args[i+1:]
 	if len(rest) > 0 && rest[0] == "--" {
 		rest = rest[1:]
 	}
-	command = append(command, rest...)
-	if len(command) == 0 {
-		command = []string{"/bin/sh"}
+	opts.command = append(opts.command, rest...)
+	if len(opts.command) == 0 {
+		opts.command = []string{"/bin/sh"}
 	}
-	return taskName, command, false, nil
+	return opts, nil
 }
 
 func runSSH(serverURL, atespace, kubeContext, axNamespace string, args []string) error {
-	taskName, cmdToRun, _, err := parseSSHArgs(args)
+	sshOpts, err := parseSSHArgs(args)
 	if err != nil {
 		return err
 	}
+	taskName := sshOpts.taskName
+	cmdToRun := sshOpts.command
 
 	client, conn, err := getAXClient(serverURL)
 	if err != nil {
@@ -1137,31 +1167,37 @@ func runSSH(serverURL, atespace, kubeContext, axNamespace string, args []string)
 	}
 	defer guestClient.Close()
 
+	isTTY := stdinIsTerminal()
 	// A bare shell on a terminal runs with -i, so it prompts and Ctrl-C stops the
 	// command it is running rather than the shell itself.
-	if stdinIsTerminal() && len(cmdToRun) == 1 && cmdToRun[0] == "/bin/sh" {
+	if isTTY && len(cmdToRun) == 1 && cmdToRun[0] == "/bin/sh" {
 		cmdToRun = []string{"/bin/sh", "-i"}
 	}
 
-	// Ctrl-C is passed on to the remote command instead of ending ax ssh. Pressing
-	// it twice in quick succession gives up on the session and exits locally, so
-	// a hung connection never traps the terminal.
-	rawSigs := make(chan os.Signal, 4)
-	signal.Notify(rawSigs, os.Interrupt)
-	defer signal.Stop(rawSigs)
-	sigs := escalateInterrupts(rawSigs, interruptExitWindow, func() {
-		fmt.Fprintln(os.Stderr, "\nax ssh: interrupted twice, exiting")
-		activeTrace.endWithin(errors.New("ax ssh: interrupted twice"), interruptFlushTimeout)
-		os.Exit(130)
-	})
+	var exitCode int
+	if isTTY && !sshOpts.noPTY {
+		exitCode, err = runSSHPTY(guestClient.Exec, os.Stdin, os.Stdout, os.Stderr, cmdToRun)
+	} else {
+		// Ctrl-C is passed on to the remote command instead of ending ax ssh. Pressing
+		// it twice in quick succession gives up on the session and exits locally, so
+		// a hung connection never traps the terminal.
+		rawSigs := make(chan os.Signal, 4)
+		signal.Notify(rawSigs, os.Interrupt)
+		defer signal.Stop(rawSigs)
+		sigs := escalateInterrupts(rawSigs, interruptExitWindow, func() {
+			fmt.Fprintln(os.Stderr, "\nax ssh: interrupted twice, exiting")
+			activeTrace.endWithin(errors.New("ax ssh: interrupted twice"), interruptFlushTimeout)
+			os.Exit(130)
+		})
 
-	exitCode, err := guestClient.Exec(context.Background(), guest.ExecOptions{
-		Command: cmdToRun,
-		Stdin:   os.Stdin,
-		Stdout:  os.Stdout,
-		Stderr:  os.Stderr,
-		Signals: sigs,
-	})
+		exitCode, err = guestClient.Exec(context.Background(), guest.ExecOptions{
+			Command: cmdToRun,
+			Stdin:   os.Stdin,
+			Stdout:  os.Stdout,
+			Stderr:  os.Stderr,
+			Signals: sigs,
+		})
+	}
 	if err != nil {
 		return err
 	}
@@ -1255,9 +1291,8 @@ func escalateInterrupts(in <-chan os.Signal, window time.Duration, exit func()) 
 	return out
 }
 
-// stdinIsTerminal reports whether standard input is a terminal rather than a
-// pipe or file.
+// stdinIsTerminal reports whether standard input is an interactive terminal
+// rather than a pipe, file, or /dev/null.
 func stdinIsTerminal() bool {
-	fi, err := os.Stdin.Stat()
-	return err == nil && fi.Mode()&os.ModeCharDevice != 0
+	return term.IsTerminal(int(os.Stdin.Fd()))
 }

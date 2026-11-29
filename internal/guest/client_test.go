@@ -20,6 +20,9 @@ import (
 	"io"
 	"net"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -27,6 +30,7 @@ import (
 
 	envguest "github.com/agent-substrate/env/guest"
 	"github.com/google/ax/internal/guest"
+	"github.com/google/ax/internal/ptyframe"
 )
 
 // startGuest serves the real guest services on a local port and returns a
@@ -236,5 +240,90 @@ func TestExecForwardsSignals(t *testing.T) {
 	}
 	if code != 130 {
 		t.Errorf("exit code = %d, want 130 (killed by SIGINT)", code)
+	}
+}
+
+func TestExecRespectsTimeout(t *testing.T) {
+	client := startGuest(t)
+
+	code, err := client.Exec(execContext(t), guest.ExecOptions{
+		Command: []string{"sh", "-c", "sleep 5"},
+		Timeout: 150 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("Exec: %v", err)
+	}
+	if code != 137 {
+		t.Errorf("exit code = %d, want 137 (killed by guest timeout SIGKILL)", code)
+	}
+}
+
+func TestExecWithRunnerPTY(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("PTY helper only runs on Linux")
+	}
+
+	runnerBin := filepath.Join(t.TempDir(), "ax-runner")
+	buildCmd := exec.Command("go", "build", "-o", runnerBin, "../../cmd/ax-runner")
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("building ax-runner: %v\n%s", err, out)
+	}
+
+	client := startGuest(t)
+	stdinR, stdinW := newPipe(t)
+	fw := ptyframe.NewWriter(stdinW)
+	stdout := &syncBuffer{}
+
+	done := make(chan struct{})
+	var (
+		code int
+		err  error
+	)
+	go func() {
+		defer close(done)
+		code, err = client.Exec(execContext(t), guest.ExecOptions{
+			Command: []string{
+				runnerBin, "pty", "--rows", "40", "--cols", "100", "--framed", "--",
+				"sh", "-c", `
+					trap 'echo "SIZE2:$(stty size)"; exit 17' WINCH
+					echo "TTY:$(tty)"
+					echo "TERM:$TERM"
+					echo "SIZE1:$(stty size)"
+					sleep 5 & wait
+				`,
+			},
+			Env:     map[string]string{"TERM": "xterm-256color"},
+			Stdin:   stdinR,
+			Stdout:  stdout,
+			Timeout: 30 * time.Second,
+		})
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for !strings.Contains(stdout.String(), "SIZE1:40 100") {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for SIZE1:40 100, got %q", stdout.String())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	if werr := fw.WriteResize(52, 130); werr != nil {
+		t.Fatalf("WriteResize: %v", werr)
+	}
+	_ = fw.Close()
+	_ = stdinW.Close()
+
+	<-done
+	if err != nil {
+		t.Fatalf("Exec: %v", err)
+	}
+	if code != 17 {
+		t.Errorf("exit code = %d, want 17 (output: %q)", code, stdout.String())
+	}
+	got := stdout.String()
+	for _, want := range []string{"TTY:/dev/pts/", "TERM:xterm-256color", "SIZE1:40 100", "SIZE2:52 130"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("output missing %q:\n%s", want, got)
+		}
 	}
 }

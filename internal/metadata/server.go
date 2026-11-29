@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/agent-substrate/env/guest"
+	"github.com/google/ax/internal/execws"
 	"github.com/google/ax/pkg/apis/v1alpha1"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
@@ -129,6 +130,7 @@ func NewServer(port int, task *v1alpha1.Task, ws *v1alpha1.Workspace, opts ...Se
 	probeMux := http.NewServeMux()
 	probeMux.HandleFunc("/healthz", s.handleHealthz)
 	probeMux.HandleFunc("/readyz", s.handleReadyz)
+	probeMux.HandleFunc(execws.ExecPath, s.handleExecWS)
 	if opt.AcceptPushes {
 		probeMux.HandleFunc("POST "+v1alpha1.RunnerSetupPath, s.handleSetupPush)
 		probeMux.HandleFunc("POST "+v1alpha1.RunnerTaskPath, s.handleTaskPush)

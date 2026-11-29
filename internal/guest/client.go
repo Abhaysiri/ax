@@ -34,9 +34,12 @@ import (
 
 // Client interacts with the in-actor guest daemon.
 type Client struct {
-	grpcConn   *grpc.ClientConn
-	process    ateenvv1alpha.ProcessServiceClient
-	filesystem ateenvv1alpha.FileSystemServiceClient
+	grpcConn    *grpc.ClientConn
+	process     ateenvv1alpha.ProcessServiceClient
+	filesystem  ateenvv1alpha.FileSystemServiceClient
+	target      string
+	targetActor string
+	tlsConfig   *tls.Config
 }
 
 // Dial connects to the guest daemon at the specified target, optionally injecting
@@ -76,9 +79,12 @@ func DialTLS(target string, targetActor string, tlsConfig *tls.Config) (*Client,
 	}
 
 	return &Client{
-		grpcConn:   conn,
-		process:    ateenvv1alpha.NewProcessServiceClient(conn),
-		filesystem: ateenvv1alpha.NewFileSystemServiceClient(conn),
+		grpcConn:    conn,
+		process:     ateenvv1alpha.NewProcessServiceClient(conn),
+		filesystem:  ateenvv1alpha.NewFileSystemServiceClient(conn),
+		target:      target,
+		targetActor: targetActor,
+		tlsConfig:   tlsConfig,
 	}, nil
 }
 

@@ -529,59 +529,69 @@ func TestParseGlobalArgs(t *testing.T) {
 
 func TestParseSSHArgs(t *testing.T) {
 	tests := []struct {
-		name        string
-		args        []string
-		wantTask    string
-		wantCommand []string
-		wantHelp    bool
-		wantErr     bool
+		name    string
+		args    []string
+		want    sshOptions
+		wantErr bool
 	}{
-		{name: "long help", args: []string{"--help"}, wantHelp: true},
-		{name: "short help", args: []string{"-h"}, wantHelp: true},
+		{name: "long help", args: []string{"--help"}, want: sshOptions{help: true}},
+		{name: "short help", args: []string{"-h"}, want: sshOptions{help: true}},
+		{name: "help after -T", args: []string{"-T", "--help"}, want: sshOptions{noPTY: true, help: true}},
 		{name: "no args", args: nil, wantErr: true},
 		{name: "no task before --", args: []string{"--", "ls"}, wantErr: true},
+		{name: "no task after -T", args: []string{"-T"}, wantErr: true},
+		{name: "no task after -T before --", args: []string{"-T", "--", "ls"}, wantErr: true},
 		{name: "unknown flag", args: []string{"--verbose", "task123"}, wantErr: true},
-		{name: "default shell", args: []string{"task123"}, wantTask: "task123", wantCommand: []string{"/bin/sh"}},
+		{name: "default shell", args: []string{"task123"}, want: sshOptions{taskName: "task123", command: []string{"/bin/sh"}}},
 		{
-			name:        "command after --",
-			args:        []string{"task123", "--", "ls", "-la", "/workspace"},
-			wantTask:    "task123",
-			wantCommand: []string{"ls", "-la", "/workspace"},
+			name: "short no-pty flag",
+			args: []string{"-T", "task123"},
+			want: sshOptions{taskName: "task123", command: []string{"/bin/sh"}, noPTY: true},
 		},
 		{
-			name:        "command without --",
-			args:        []string{"task123", "python3", "main.py"},
-			wantTask:    "task123",
-			wantCommand: []string{"python3", "main.py"},
+			name: "long no-pty flag with command",
+			args: []string{"--no-pty", "task123", "--", "ls", "-la"},
+			want: sshOptions{taskName: "task123", command: []string{"ls", "-la"}, noPTY: true},
 		},
 		{
-			name:        "later -- is kept with leading --",
-			args:        []string{"task123", "--", "git", "log", "--", "file"},
-			wantTask:    "task123",
-			wantCommand: []string{"git", "log", "--", "file"},
+			name: "no-pty flag after -- belongs to remote command",
+			args: []string{"task123", "--", "cmd", "-T", "--no-pty"},
+			want: sshOptions{taskName: "task123", command: []string{"cmd", "-T", "--no-pty"}},
 		},
 		{
-			name:        "later -- is kept without leading --",
-			args:        []string{"task123", "git", "log", "--", "file"},
-			wantTask:    "task123",
-			wantCommand: []string{"git", "log", "--", "file"},
+			name: "command after --",
+			args: []string{"task123", "--", "ls", "-la", "/workspace"},
+			want: sshOptions{taskName: "task123", command: []string{"ls", "-la", "/workspace"}},
 		},
 		{
-			name:        "help after the task name goes to the remote command",
-			args:        []string{"task123", "--", "git", "--help"},
-			wantTask:    "task123",
-			wantCommand: []string{"git", "--help"},
+			name: "command without --",
+			args: []string{"task123", "python3", "main.py"},
+			want: sshOptions{taskName: "task123", command: []string{"python3", "main.py"}},
+		},
+		{
+			name: "later -- is kept with leading --",
+			args: []string{"task123", "--", "git", "log", "--", "file"},
+			want: sshOptions{taskName: "task123", command: []string{"git", "log", "--", "file"}},
+		},
+		{
+			name: "later -- is kept without leading --",
+			args: []string{"task123", "git", "log", "--", "file"},
+			want: sshOptions{taskName: "task123", command: []string{"git", "log", "--", "file"}},
+		},
+		{
+			name: "help after the task name goes to the remote command",
+			args: []string{"task123", "--", "git", "--help"},
+			want: sshOptions{taskName: "task123", command: []string{"git", "--help"}},
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			task, command, help, err := parseSSHArgs(tt.args)
+			got, err := parseSSHArgs(tt.args)
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("parseSSHArgs(%q) error = %v, wantErr %v", tt.args, err, tt.wantErr)
 			}
-			if task != tt.wantTask || help != tt.wantHelp || !reflect.DeepEqual(command, tt.wantCommand) {
-				t.Errorf("parseSSHArgs(%q) = (%q, %q, %v), want (%q, %q, %v)",
-					tt.args, task, command, help, tt.wantTask, tt.wantCommand, tt.wantHelp)
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("parseSSHArgs(%q) = %+v, want %+v", tt.args, got, tt.want)
 			}
 		})
 	}

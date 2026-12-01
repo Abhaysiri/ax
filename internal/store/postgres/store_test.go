@@ -393,3 +393,45 @@ func TestSaveTaskPreservesUnspecifiedState(t *testing.T) {
 		t.Fatalf("stored state = %v, want UNSPECIFIED", got.GetStatus().GetState())
 	}
 }
+
+func openBenchStore(b *testing.B) *Store {
+	b.Helper()
+	url := os.Getenv("AX_TEST_POSTGRES_URL")
+	if url == "" {
+		b.Skip("AX_TEST_POSTGRES_URL not set")
+	}
+	s, err := Open(b.Context(), url, Options{})
+	if err != nil {
+		b.Fatalf("Open: %v", err)
+	}
+	b.Cleanup(func() { s.Close() })
+	return s
+}
+
+func BenchmarkAcquireLock(b *testing.B) {
+	s := openBenchStore(b)
+	ctx := b.Context()
+	b.ResetTimer()
+	for b.Loop() {
+		unlock, err := s.Lock(ctx, "task", "default", "bench-task")
+		if err != nil {
+			b.Fatalf("Lock: %v", err)
+		}
+		unlock()
+	}
+}
+
+func BenchmarkConcurrentRLock(b *testing.B) {
+	s := openBenchStore(b)
+	ctx := b.Context()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			unlock, err := s.RLock(ctx, "workspace", "default", "bench-shared-ws")
+			if err != nil {
+				b.Fatalf("RLock: %v", err)
+			}
+			unlock()
+		}
+	})
+}

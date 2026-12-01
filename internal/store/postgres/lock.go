@@ -131,52 +131,66 @@ func (s *Store) acquireLock(ctx context.Context, kind, atespace, name string, mo
 }
 
 // tryAcquire atomically purges expired leases for key and inserts a new lease
-// row if no conflicting lease is currently held.
+// row if no conflicting lease is currently held, batching all statements into a
+// single network round trip.
 func (s *Store) tryAcquire(ctx context.Context, key, token string, mode lockMode) (bool, error) {
-	var acquired bool
-	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		// 1. Serialize concurrent RLock/Lock attempts on the same key (2-arg int4
-		// advisory lock space, released automatically when BeginFunc commits).
-		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('ax:lock'), hashtext($1))`, key); err != nil {
-			return err
-		}
-
-		// 2. Reclaim any expired leases left behind by crashed holders.
-		if _, err := tx.Exec(ctx, `DELETE FROM locks WHERE key = $1 AND expires_at <= clock_timestamp()`, key); err != nil {
-			return err
-		}
-
-		// 3. Check for conflicting active leases: exclusive ('X') conflicts with
-		// any active row; shared ('S') conflicts only with an active 'X' row.
-		conflictSQL := `SELECT EXISTS (SELECT 1 FROM locks WHERE key = $1)`
-		if mode == lockModeShared {
-			conflictSQL = `SELECT EXISTS (SELECT 1 FROM locks WHERE key = $1 AND mode = 'X')`
-		}
-		var blocked bool
-		if err := tx.QueryRow(ctx, conflictSQL, key).Scan(&blocked); err != nil {
-			return err
-		}
-		if blocked {
-			return nil
-		}
-
-		// 4. No conflict: record this holder's lease row.
-		if _, err := tx.Exec(ctx, `
-			INSERT INTO locks (key, token, mode, expires_at)
-			VALUES ($1, $2, $3, clock_timestamp() + $4 * interval '1 millisecond')`,
-			key, token, string(mode), s.ttlMillis()); err != nil {
-			return err
-		}
-		acquired = true
-		return nil
-	})
-	if err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return false, ctxErr
-		}
-		return false, fmt.Errorf("acquiring lock %s (%s): %w", key, mode, err)
+	batch := &pgx.Batch{}
+	batch.Queue(`BEGIN`)
+	// 1. Serialize conflicting acquisitions on the same key. Shared locks
+	// (RLock) take a shared advisory lock so concurrent readers do not queue
+	// behind each other, while exclusive locks serialize against both.
+	if mode == lockModeShared {
+		batch.Queue(`SELECT pg_advisory_xact_lock_shared(hashtext('ax:lock'), hashtext($1))`, key)
+	} else {
+		batch.Queue(`SELECT pg_advisory_xact_lock(hashtext('ax:lock'), hashtext($1))`, key)
 	}
-	return acquired, nil
+	// 2. Purge expired leases and insert our lease if no active conflicting
+	// lease exists. Kept as a separate statement after the advisory lock so
+	// READ COMMITTED takes its snapshot after waiting.
+	batch.Queue(`
+		WITH expired AS (
+			DELETE FROM locks WHERE key = $1 AND expires_at <= clock_timestamp()
+		)
+		INSERT INTO locks (key, token, mode, expires_at)
+		SELECT $1, $2, $3, clock_timestamp() + $4 * interval '1 millisecond'
+		WHERE NOT EXISTS (
+			SELECT 1 FROM locks
+			WHERE key = $1 AND expires_at > clock_timestamp()
+				AND ($3 = 'X' OR mode = 'X')
+		)
+		ON CONFLICT (key, token) DO NOTHING`,
+		key, token, string(mode), s.ttlMillis())
+	batch.Queue(`COMMIT`)
+
+	br := s.pool.SendBatch(ctx, batch)
+	if _, err := br.Exec(); err != nil {
+		_ = br.Close()
+		return false, s.acquireErr(ctx, key, mode, err)
+	}
+	if _, err := br.Exec(); err != nil {
+		_ = br.Close()
+		return false, s.acquireErr(ctx, key, mode, err)
+	}
+	tag, err := br.Exec()
+	if err != nil {
+		_ = br.Close()
+		return false, s.acquireErr(ctx, key, mode, err)
+	}
+	if _, err := br.Exec(); err != nil {
+		_ = br.Close()
+		return false, s.acquireErr(ctx, key, mode, err)
+	}
+	if err := br.Close(); err != nil {
+		return false, s.acquireErr(ctx, key, mode, err)
+	}
+	return tag.RowsAffected() > 0, nil
+}
+
+func (s *Store) acquireErr(ctx context.Context, key string, mode lockMode, err error) error {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	return fmt.Errorf("acquiring lock %s (%s): %w", key, mode, err)
 }
 
 func (s *Store) ttlMillis() int64 {
